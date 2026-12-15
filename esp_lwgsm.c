@@ -628,7 +628,9 @@ static lwgsmr_t esp_lwgsm_event_cb(lwgsm_evt_t* evt)
  * the URC only reports changes, and a modem that registered before URCs were
  * enabled after its reset sends none.
  * \return          ESP_OK once registered (home or roaming), ESP_FAIL after
- *                  ESP_LWGSM_REG_WAIT_MAX_MS so the caller retries with a reset
+ *                  ESP_LWGSM_REG_WAIT_MAX_MS so the caller retries (with a
+ *                  modem reset from esp_lwgsm_reinit; from esp_lwgsm_init on
+ *                  first boot the retry goes straight back to waiting)
  */
 static esp_err_t prv_esp_lwgsm_wait_registered(void)
 {
@@ -637,7 +639,10 @@ static esp_err_t prv_esp_lwgsm_wait_registered(void)
     uint32_t waited = 0;
 
     for(;;){
-        if(lwgsm_network_update_reg_status(NULL, NULL, 1) == lwgsmOK){
+        lwgsmr_t ret = lwgsm_network_update_reg_status(NULL, NULL, 1);
+        /* After the query: it can block up to its own timeout (10 s) */
+        waited = esp_log_timestamp() - start;
+        if(ret == lwgsmOK){
             status = lwgsm_network_get_reg_status();
             if(status == LWGSM_NETWORK_REG_STATUS_CONNECTED ||
                status == LWGSM_NETWORK_REG_STATUS_CONNECTED_ROAMING){
@@ -646,11 +651,10 @@ static esp_err_t prv_esp_lwgsm_wait_registered(void)
                 return ESP_OK;
             }
         }
-        if(waited >= ESP_LWGSM_REG_WAIT_MAX_MS){
+        if(waited + ESP_LWGSM_REG_POLL_MS >= ESP_LWGSM_REG_WAIT_MAX_MS){
             break;
         }
         lwgsm_delay(ESP_LWGSM_REG_POLL_MS);
-        waited = esp_log_timestamp() - start;
     }
 
     ESP_LOGE(TAG, "Not registered on the network after %u ms (status %d).",
