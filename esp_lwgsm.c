@@ -42,6 +42,10 @@
 
 #define CHECK_LWGSMOK(x)    do{ if((x) != lwgsmOK){ return -1; }} while(0)
 
+/* Network attach retries in prv_esp_lwgsm_init: ~1 min before giving up */
+#define ESP_LWGSM_ATTACH_MAX_ATTEMPTS       12
+#define ESP_LWGSM_ATTACH_RETRY_DELAY_MS     5000
+
 /*******************************************************************************
  * 
  * Typedefs, enums and structs
@@ -120,21 +124,27 @@ esp_err_t esp_lwgsm_reset_sw()
      * lets the caller's retry path issue a fresh hardware reset. */
     int attempts = 60;
 
+    /* Direct detach, not lwgsm_network_request_detach(): see the attach in
+     * prv_esp_lwgsm_init(). Best effort only: the CFUN reset below drops the
+     * PDP context anyway, and gating the reset on a detach that fails (it
+     * does when the cell is gone, which is when we get here) left the modem
+     * un-reset and the network down. */
     if(lwgsm_network_is_attached()){
-        ret = lwgsm_network_request_detach();
+        ret = lwgsm_network_detach(NULL, NULL, 1);
+        if(ret != lwgsmOK){
+            ESP_LOGW(TAG, "Detach before reset failed (%d). Resetting anyway.", (int)ret);
+        }
     }
 
-    if(ret == lwgsmOK){
-        ret = lwgsm_reset(NULL, NULL, 1);
-        do{
-            ret = lwgsm_check_at(1);
-        }while(ret != lwgsmOK && --attempts > 0);
-        if(ret != lwgsmOK){
-            ESP_LOGE(TAG, "Modem not answering AT after reset.");
-            return ESP_FAIL;
-        }
-        ret = lwgsm_config_module(NULL, NULL, 1);
+    ret = lwgsm_reset(NULL, NULL, 1);
+    do{
+        ret = lwgsm_check_at(1);
+    }while(ret != lwgsmOK && --attempts > 0);
+    if(ret != lwgsmOK){
+        ESP_LOGE(TAG, "Modem not answering AT after reset.");
+        return ESP_FAIL;
     }
+    ret = lwgsm_config_module(NULL, NULL, 1);
 
     return ret == lwgsmOK ? ESP_OK : ESP_FAIL;
 }
@@ -634,7 +644,10 @@ static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
     }
     
     if(reinit){
-        ESP_LOGI(TAG, "Reset GSM module...");
+        /* State the reset starts from: attached=0 here means the cell dropped
+         * the attach on its own (no detach will be sent before the reset). */
+        ESP_LOGI(TAG, "Reset GSM module (attached=%u, reg status=%d)...",
+                 (unsigned)lwgsm_network_is_attached(), (int)lwgsm_network_get_reg_status());
         lwgsm_reset_hw(1000, 1);
         ret = esp_lwgsm_reset_sw();
         if(ret != lwgsmOK){
@@ -675,11 +688,30 @@ static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
         return ret;
     }
 
+    /* Direct attach (CGATT? -> CGNAPN -> CNCFG -> CNACT), never the
+     * refcounted lwgsm_network_request_attach(). Its static counter survives
+     * a modem reset: once the cell dropped the attach on its own (is_attached
+     * cleared, counter still 1), every later request returned OK without
+     * sending CNACT, so after each reset the APP network stayed down, every
+     * CAOPEN failed and only a chip reset recovered. This file is the only
+     * user of the network, so the counter served nobody.
+     *
+     * Bounded: on failure return so the caller retries on its own schedule
+     * (the connection monitor answers a failed network reboot with another
+     * one, which resets the modem) instead of spinning here, where its dwell
+     * watchdog cannot run. */
+    int attach_attempts = ESP_LWGSM_ATTACH_MAX_ATTEMPTS;
     do{
-        ret = lwgsm_network_request_attach();
-        if(ret != lwgsmOK){lwgsm_delay(5000);};
-    } while(ret != lwgsmOK);
-    
+        ret = lwgsm_network_attach(NULL, NULL, NULL, NULL, NULL, 1);
+        if(ret != lwgsmOK && --attach_attempts > 0){
+            lwgsm_delay(ESP_LWGSM_ATTACH_RETRY_DELAY_MS);
+        }
+    } while(ret != lwgsmOK && attach_attempts > 0);
+
+    if(ret != lwgsmOK){
+        ESP_LOGE(TAG, "Network attach failed %d times (last %d).", ESP_LWGSM_ATTACH_MAX_ATTEMPTS, (int)ret);
+    }
+
     res = ret == lwgsmOK ? ESP_OK : ESP_FAIL;
 
     return res;
