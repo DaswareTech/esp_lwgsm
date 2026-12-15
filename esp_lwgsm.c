@@ -46,6 +46,10 @@
 #define ESP_LWGSM_ATTACH_MAX_ATTEMPTS       12
 #define ESP_LWGSM_ATTACH_RETRY_DELAY_MS     5000
 
+/* Registration wait in prv_esp_lwgsm_init before the PDP context is set up */
+#define ESP_LWGSM_REG_WAIT_MAX_MS           60000
+#define ESP_LWGSM_REG_POLL_MS               1000
+
 /*******************************************************************************
  * 
  * Typedefs, enums and structs
@@ -84,6 +88,7 @@ static int rx_pbuf_tot_len;
 static lwgsmr_t esp_lwgsm_event_cb(lwgsm_evt_t* evt);
 static lwgsm_evt_fn esp_lwgsm_user_cb;
 static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit);
+static esp_err_t prv_esp_lwgsm_wait_registered(void);
 
 /*******************************************************************************
  * 
@@ -616,6 +621,43 @@ static lwgsmr_t esp_lwgsm_event_cb(lwgsm_evt_t* evt)
  * \param[in]       reinit: Flag to indicate if the function should initialize or reinitialize
  * \return          \ref lwgsmOK on success, member of \ref lwgsmr_t otherwise
  */
+/**
+ * \brief           Wait, bounded, until the modem is registered on the network
+ *
+ * Polls the EPS registration (AT+CEREG?) rather than trusting the URC alone:
+ * the URC only reports changes, and a modem that registered before URCs were
+ * enabled after its reset sends none.
+ * \return          ESP_OK once registered (home or roaming), ESP_FAIL after
+ *                  ESP_LWGSM_REG_WAIT_MAX_MS so the caller retries with a reset
+ */
+static esp_err_t prv_esp_lwgsm_wait_registered(void)
+{
+    lwgsm_network_reg_status_t status = LWGSM_NETWORK_REG_STATUS_SIM_ERR;
+    uint32_t start = esp_log_timestamp();
+    uint32_t waited = 0;
+
+    for(;;){
+        if(lwgsm_network_update_reg_status(NULL, NULL, 1) == lwgsmOK){
+            status = lwgsm_network_get_reg_status();
+            if(status == LWGSM_NETWORK_REG_STATUS_CONNECTED ||
+               status == LWGSM_NETWORK_REG_STATUS_CONNECTED_ROAMING){
+                ESP_LOGI(TAG, "Registered on the network (status %d) after %u ms.",
+                         (int)status, (unsigned)waited);
+                return ESP_OK;
+            }
+        }
+        if(waited >= ESP_LWGSM_REG_WAIT_MAX_MS){
+            break;
+        }
+        lwgsm_delay(ESP_LWGSM_REG_POLL_MS);
+        waited = esp_log_timestamp() - start;
+    }
+
+    ESP_LOGE(TAG, "Not registered on the network after %u ms (status %d).",
+             (unsigned)waited, (int)status);
+    return ESP_FAIL;
+}
+
 static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
 {
     lwgsmr_t ret;
@@ -673,6 +715,13 @@ static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
         if(rssi != 0){ break; }
         lwgsm_delay(5000);
     } while((rssi == 0) && (ret == lwgsmOK));
+
+    /* The PDP context (AT+CGACT) is refused until the modem is registered,
+     * which after a reset takes from under a second to several: wait for it
+     * instead of failing "Cannot set APN credentials" and costing the caller
+     * another modem reset. */
+    res = prv_esp_lwgsm_wait_registered();
+    if(res != ESP_OK){ return res; }
 
     ret = aws_prov_get_gsm_settings(&apn_name, &pdp_address);
     if(ret != ESP_OK){ return ret; }
