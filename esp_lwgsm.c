@@ -163,7 +163,7 @@ esp_err_t esp_lwgsm_reset_sw()
  * parser's CGATT? check) for the application to act on.
  * \return          ESP_OK if registered, attached and with a measurable signal;
  *                  ESP_ERR_INVALID_STATE otherwise (or ESP_FAIL if the modem
- *                  does not answer the registration query)
+ *                  does not answer the registration or signal query)
  */
 esp_err_t esp_lwgsm_check_link(void)
 {
@@ -184,8 +184,12 @@ esp_err_t esp_lwgsm_check_link(void)
         ESP_LOGW(TAG, "Link check: not attached.");
         return ESP_ERR_INVALID_STATE;
     }
+    if (lwgsm_network_rssi(&rssi, NULL, NULL, pdTRUE) != lwgsmOK) {
+        ESP_LOGW(TAG, "Link check: modem did not answer AT+CSQ.");
+        return ESP_FAIL;
+    }
     /* AT+CSQ 99 ("not known or not detectable") is reported as 0 */
-    if (lwgsm_network_rssi(&rssi, NULL, NULL, pdTRUE) == lwgsmOK && rssi == 0) {
+    if (rssi == 0) {
         ESP_LOGW(TAG, "Link check: no signal (AT+CSQ 99) although registered.");
         return ESP_ERR_INVALID_STATE;
     }
