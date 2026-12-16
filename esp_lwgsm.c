@@ -155,6 +155,48 @@ esp_err_t esp_lwgsm_reset_sw()
 }
 
 /**
+ * \brief           Check that the cellular link can carry a connection
+ *
+ * Refreshes the registration (AT+CEREG?) and reads the signal (AT+CSQ). The
+ * refresh also updates lwgsm's cached status, so a loss the modem did not
+ * report raises LWGSM_EVT_NETWORK_REG_CHANGED (and DETACHED through the
+ * parser's CGATT? check) for the application to act on.
+ * \return          ESP_OK if registered, attached and with a measurable signal;
+ *                  ESP_ERR_INVALID_STATE otherwise (or ESP_FAIL if the modem
+ *                  does not answer the registration or signal query)
+ */
+esp_err_t esp_lwgsm_check_link(void)
+{
+    lwgsm_network_reg_status_t status;
+    int16_t rssi = 0;
+
+    if (lwgsm_network_update_reg_status(NULL, NULL, 1) != lwgsmOK) {
+        ESP_LOGW(TAG, "Link check: modem did not answer AT+CEREG?.");
+        return ESP_FAIL;
+    }
+    status = lwgsm_network_get_reg_status();
+    if (status != LWGSM_NETWORK_REG_STATUS_CONNECTED &&
+        status != LWGSM_NETWORK_REG_STATUS_CONNECTED_ROAMING) {
+        ESP_LOGW(TAG, "Link check: not registered (status %d).", (int)status);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!lwgsm_network_is_attached()) {
+        ESP_LOGW(TAG, "Link check: not attached.");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (lwgsm_network_rssi(&rssi, NULL, NULL, pdTRUE) != lwgsmOK) {
+        ESP_LOGW(TAG, "Link check: modem did not answer AT+CSQ.");
+        return ESP_FAIL;
+    }
+    /* AT+CSQ 99 ("not known or not detectable") is reported as 0 */
+    if (rssi == 0) {
+        ESP_LOGW(TAG, "Link check: no signal (AT+CSQ 99) although registered.");
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+/**
  * \brief           Creates a TCP connection to a specified host and port
  * \param[in]       fd: Socket handler. The number of the 'lwgsm_conn_t' to use
  * \param[in]       host: The host address
@@ -176,6 +218,19 @@ esp_err_t esp_lwgsm_connect(int* fd, const char* host, int port, uint8_t block)
             *fd = -1;
         }
         return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Fail fast when the link cannot carry a connection: a TCP open on a
+     * dead link blocks for the 60 s CAOPEN timeout, and the MQTT layer tries
+     * 5 times per round, so a coverage loss the modem never reports (no
+     * +CEREG / +CGATT change: lwgsm still thinks registered and attached)
+     * took ~10 min to escalate to a network reboot. */
+    res = esp_lwgsm_check_link();
+    if (res != ESP_OK) {
+        if (fd != NULL) {
+            *fd = -1;
+        }
+        return res;
     }
 
     pClient = lwgsm_netconn_new(LWGSM_NETCONN_TYPE_TCP);
@@ -666,7 +721,6 @@ static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
 {
     lwgsmr_t ret;
     esp_err_t res;
-    int16_t rssi = 0;
     char* apn_name;
     char* pdp_address;
 
@@ -713,19 +767,21 @@ static esp_err_t prv_esp_lwgsm_init(lwgsm_evt_fn evt_func, uint8_t reinit)
         }
     }
 
-    /* Check signal strength */
-    do{
-        ret = lwgsm_network_rssi(&rssi, NULL, NULL, pdTRUE);
-        if(rssi != 0){ break; }
-        lwgsm_delay(5000);
-    } while((rssi == 0) && (ret == lwgsmOK));
-
     /* The PDP context (AT+CGACT) is refused until the modem is registered,
      * which after a reset takes from under a second to several: wait for it
      * instead of failing "Cannot set APN credentials" and costing the caller
      * another modem reset. */
     res = prv_esp_lwgsm_wait_registered();
     if(res != ESP_OK){ return res; }
+
+    /* One signal reading, for the log only, once registered. This used to
+     * loop before the registration wait until the reading was non-zero, with
+     * no bound: with no coverage (AT+CSQ 99, read as 0) the bring-up stuck
+     * there until the task watchdog, where neither the caller's retries nor
+     * its dwell watchdog could run. The bounded wait above covers "no
+     * network"; reading after it also avoids AT+CSQ's 120 s timeout on a
+     * modem that froze between first-boot retries. */
+    (void)lwgsm_network_rssi(NULL, NULL, NULL, pdTRUE);
 
     ret = aws_prov_get_gsm_settings(&apn_name, &pdp_address);
     if(ret != ESP_OK){ return ret; }
