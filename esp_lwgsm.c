@@ -295,7 +295,22 @@ esp_err_t esp_lwgsm_close(int fd)
         return ESP_ERR_INVALID_STATE;
     }
 
-    if(lwgsm_netconn_getconnnum(pClient) != fd){
+    int cur_fd = lwgsm_netconn_getconnnum(pClient);
+    if (cur_fd != fd) {
+        if (cur_fd < 0) {
+            /* Underlying conn was cleared (e.g. by a modem reset while open).
+             * Clean up the orphaned netconn and cached pbuf so future connects
+             * are not permanently rejected with ESP_ERR_INVALID_STATE. */
+            ESP_LOGW(TAG, "esp_lwgsm_close: netconn orphaned (fd=%d, cur_fd=%d); cleaning up.", fd, cur_fd);
+            if (pbuf != NULL) {
+                lwgsm_pbuf_free(pbuf);
+                pbuf = NULL;
+            }
+            rx_offset = 0;
+            rx_pbuf_tot_len = 0;
+            (void)lwgsm_netconn_delete(pClient);
+            pClient = NULL;
+        }
         return -1;
     }
 
